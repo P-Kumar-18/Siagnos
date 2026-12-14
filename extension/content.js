@@ -1,6 +1,127 @@
 let hasReportedThisDocument = false;
 let leaveEventSent = false;
 let pendingNavigation = false;
+let confirmationHost = null;
+let displayedPendingId = null;
+
+/*
+ * Guard against invalidated extension contexts (e.g. after reloading the
+ * extension) and consume runtime.lastError when a tab unloads mid-message.
+ */
+function safeSendMessage(message, callback) {
+  if (!chrome.runtime?.id) {
+    if (callback) callback(undefined, new Error("Extension context invalidated"));
+    return;
+  }
+  try {
+    chrome.runtime.sendMessage(message, (response) => {
+      const lastError = chrome.runtime.lastError;
+      if (callback) callback(response, lastError);
+    });
+  } catch (error) {
+    if (callback) callback(undefined, error);
+  }
+}
+
+// Ask the background worker if this fic has an unresolved close to confirm.
+function requestPendingClose() {
+  const state = getPageState();
+  if (!state) return;
+  safeSendMessage(
+    { type: "GET_PENDING_CLOSE", fic_id: state.fic_id },
+    (response, lastError) => {
+      if (lastError) return;
+      renderPendingClose(response?.pending ?? null);
+    }
+  );
+}
+
+/*
+ * Render the in-page confirmation prompt inside a closed shadow root
+ * so AO3 skins and site CSS cannot alter or hide it.
+ */
+function renderPendingClose(pending) {
+  if (!pending) {
+    confirmationHost?.remove();
+    confirmationHost = null;
+    displayedPendingId = null;
+    return;
+  }
+  const state = getPageState();
+  if (!state || Number(state.fic_id) !== Number(pending.fic_id)) return;
+  if (displayedPendingId === pending.id && confirmationHost) return;
+
+  confirmationHost?.remove();
+  displayedPendingId = pending.id;
+  confirmationHost = document.createElement("div");
+  confirmationHost.id = "siagnos-confirmation-host";
+  confirmationHost.style.cssText = "all:initial;position:fixed;z-index:2147483647;right:20px;bottom:20px;";
+  const shadow = confirmationHost.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = `
+    @keyframes siagnos-pop{from{opacity:0;transform:translateY(12px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+    .card{position:relative;overflow:hidden;font:14px/1.45 system-ui,-apple-system,sans-serif;color:#f8fafc;background:linear-gradient(165deg,#1b1f2e 0%,#121520 100%);border:1px solid rgba(255,255,255,.14);border-radius:14px;box-shadow:0 18px 44px rgba(0,0,0,.48),0 0 0 1px rgba(224,90,71,.28);padding:16px 18px;width:320px;box-sizing:border-box;animation:siagnos-pop .18s cubic-bezier(.16,1,.3,1)}
+    .card::before{content:"";position:absolute;top:0;left:0;right:0;height:3px;background:linear-gradient(90deg,#e05a47,#f59e0b)}
+    .header{display:flex;align-items:center;gap:8px;margin:0 0 8px}
+    .badge{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#ffd8cf;background:rgba(224,90,71,.22);border:1px solid rgba(224,90,71,.45);border-radius:999px;padding:2px 8px}
+    .title{font-weight:650;font-size:14px;margin:0;color:#fff}
+    .copy{margin:0 0 14px;color:#cbd5e1;font-size:13.5px}
+    .copy strong{color:#fff;font-weight:650}
+    .actions{display:flex;gap:8px;justify-content:flex-end}
+    button{font:600 13px system-ui,-apple-system,sans-serif;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;transition:transform .12s ease,background-color .12s ease,box-shadow .12s ease}
+    button:active:not(:disabled){transform:translateY(1px)}
+    .yes{background:#e05a47;color:#fff;box-shadow:0 4px 14px rgba(224,90,71,.38)}
+    .yes:hover:not(:disabled){background:#eb6b58;transform:translateY(-1px)}
+    .no{background:#262b3b;color:#e2e8f0;border:1px solid rgba(255,255,255,.1)}
+    .no:hover:not(:disabled){background:#32384d}
+    button:disabled{opacity:.55;cursor:wait}
+    .error{color:#fca5a5;margin:10px 0 0;font-size:12px}
+  `;
+  const card = document.createElement("section");
+  card.className = "card";
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-label", "Confirm reading progress");
+  card.innerHTML = `<div class="header"><span class="badge">Siagnos</span><p class="title">Reading check</p></div><p class="copy">Did you read through <strong>chapter ${Number(pending.chapter_number)}</strong>?</p><div class="actions"><button class="no" type="button">No</button><button class="yes" type="button">Yes</button></div><p class="error" role="status" hidden></p>`;
+  shadow.append(style, card);
+  document.documentElement.appendChild(confirmationHost);
+
+  const noButton = shadow.querySelector(".no");
+  const yesButton = shadow.querySelector(".yes");
+  const error = shadow.querySelector(".error");
+  noButton.addEventListener("click", () => resolvePrompt("DISCARD_PENDING_CLOSE", pending));
+  yesButton.addEventListener("click", () => resolvePrompt("CONFIRM_PENDING_CLOSE", pending));
+
+  function resolvePrompt(type, item) {
+    noButton.disabled = true;
+    yesButton.disabled = true;
+    error.hidden = true;
+    safeSendMessage({
+      type,
+      fic_id: item.fic_id,
+      pending_id: item.id,
+    }, (result, lastError) => {
+      if (lastError) {
+        noButton.disabled = false;
+        yesButton.disabled = false;
+        error.textContent = "Could not reach the tracker. Your prompt is saved; please retry.";
+        error.hidden = false;
+        return;
+      }
+      if (result?.ok || result?.stale) {
+        if (displayedPendingId === item.id) requestPendingClose();
+        return;
+      }
+      noButton.disabled = false;
+      yesButton.disabled = false;
+      error.textContent = "Confirmation failed. Your prompt is still saved; please retry.";
+      error.hidden = false;
+    });
+  }
+}
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message?.type === "PENDING_CLOSE_UPDATED") renderPendingClose(message.pending);
+});
 
 function getPageState() {
   const path = window.location.pathname;
@@ -78,7 +199,7 @@ function reportVisiblePage() {
 
   hasReportedThisDocument = true;
 
-  chrome.runtime.sendMessage({
+  safeSendMessage({
     type: "PAGE_STATE",
     data: pageState,
   });
@@ -179,7 +300,10 @@ function getDestinationChapter(link) {
    * AO3's explicit next/previous links give us enough
    * information to resolve adjacent chapter navigation.
    */
-  const linkText = link.textContent?.trim().toLowerCase();
+  const linkText = link.textContent
+    ?.replace(/[←→]/g, "")
+    .trim()
+    .toLowerCase();
 
   if (linkText === "next chapter") {
     return {
@@ -225,12 +349,18 @@ function sendProgressEvent(destination) {
     timestamp: new Date().toISOString(),
   };
 
-  chrome.runtime.sendMessage({
+  safeSendMessage({
     type: "TRACKING_EVENT",
     data: event,
   });
 
   console.log("Siagnos navigation detected:", event);
+}
+
+// Resolve text-node or nested-element click targets to their enclosing link.
+function closestLink(target) {
+  const element = target instanceof Element ? target : target?.parentElement;
+  return element?.closest("a") ?? null;
 }
 
 function handleChapterNavigation(event) {
@@ -251,7 +381,7 @@ function handleChapterNavigation(event) {
     return;
   }
 
-  const link = event.target.closest("a");
+  const link = closestLink(event.target);
 
   if (!link) {
     return;
@@ -289,7 +419,7 @@ function sendCloseEvent() {
     timestamp: new Date().toISOString(),
   };
 
-  chrome.runtime.sendMessage({
+  safeSendMessage({
     type: "TRACKING_EVENT",
     data: event,
   });
@@ -299,6 +429,7 @@ function sendCloseEvent() {
 
 // Report the currently visible page once.
 reportVisiblePage();
+requestPendingClose();
 
 // Handle pages that become visible after being prerendered/hidden.
 document.addEventListener(
@@ -320,19 +451,7 @@ if ("prerendering" in document) {
  */
 document.addEventListener(
   "click",
-  (event) => {
-    const link = event.target.closest("a");
-
-    console.log("Siagnos click:", {
-      target: event.target,
-      link: link,
-      href: link?.href ?? null,
-      rel: link?.getAttribute("rel") ?? null,
-      text: link?.textContent?.trim() ?? null,
-    });
-
-    handleChapterNavigation(event);
-  },
+  handleChapterNavigation,
   true
 );
 
