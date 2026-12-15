@@ -2,6 +2,8 @@ import { SIAGNOS_CONFIG } from "./config.js";
 
 const TRACKING_ENDPOINT = `${SIAGNOS_CONFIG.API_BASE_URL}/tracker/event`;
 const PENDING_KEY = "pending_close_events";
+const activePorts = new Map();
+const knownTitles = new Map();
 
 /*
  * Serialize read-modify-write updates to pending_close_events so
@@ -16,6 +18,67 @@ function withPendingLock(operation) {
   return result;
 }
 
+/*
+ * Track open AO3 page ports so abrupt tab closes still report a close
+ * event even if pagehide sendMessage is cut off during teardown.
+ */
+chrome.runtime.onConnect?.addListener((port) => {
+  if (port.name !== "siagnos-page") return;
+  const tabId = port.sender?.tab?.id ?? null;
+  const context = {
+    tabId,
+    fic_id: null,
+    chapter_number: null,
+    title: null,
+    leaveHandled: false,
+  };
+  activePorts.set(port, context);
+
+  port.onMessage.addListener((msg) => {
+    if (msg?.type === "PAGE_CONTEXT" && msg.data) {
+      context.fic_id = msg.data.fic_id ?? null;
+      context.chapter_number = msg.data.chapter_number ?? null;
+      context.title = msg.data.title ?? null;
+      if (context.fic_id && context.title) {
+        knownTitles.set(String(context.fic_id), context.title);
+      }
+      return;
+    }
+    if (msg?.type === "LEAVE_HANDLED") {
+      context.leaveHandled = true;
+    }
+  });
+
+  /*
+   * Fallback for abrupt tab closes where pagehide sendMessage is dropped
+   * before the MV3 service worker wakes up.
+   */
+  port.onDisconnect.addListener(() => {
+    activePorts.delete(port);
+    if (context.leaveHandled || !context.fic_id || !context.chapter_number) return;
+    const closeEvent = {
+      fic_id: context.fic_id,
+      chapter_number: context.chapter_number,
+      event_type: "close",
+      timestamp: new Date().toISOString(),
+    };
+    void handleTrackingEvent(
+      { ...closeEvent, tab_id: tabId, window_id: port.sender?.tab?.windowId ?? null },
+      closeEvent,
+      tabId
+    );
+  });
+});
+
+// Prevent port disconnect from emitting a duplicate close after explicit leave.
+function markPortLeaveHandled(tabId, ficId) {
+  for (const ctx of activePorts.values()) {
+    if (ctx.tabId === tabId && Number(ctx.fic_id) === Number(ficId)) {
+      ctx.leaveHandled = true;
+    }
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "PAGE_STATE") {
     const pageState = {
@@ -23,12 +86,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       tab_id: sender.tab?.id ?? null,
       window_id: sender.tab?.windowId ?? null,
     };
+    if (pageState.fic_id && pageState.title) {
+      knownTitles.set(String(pageState.fic_id), pageState.title);
+    }
     chrome.storage.local.set({ latest_page_state: pageState });
     return;
   }
 
   if (message?.type === "TRACKING_EVENT") {
     const payload = buildTrackingPayload(message.data);
+    markPortLeaveHandled(sender.tab?.id ?? null, payload.fic_id);
     const storedEvent = {
       ...payload,
       tab_id: sender.tab?.id ?? null,
@@ -62,7 +129,14 @@ async function readPending() {
 
 async function getPendingClose(ficId) {
   const all = await readPending();
-  return all[String(ficId)] || null;
+  if (ficId != null && all[String(ficId)]) {
+    return all[String(ficId)];
+  }
+  // Fall back to the most recent pending close so one-shots can be confirmed on the next page.
+  const entries = Object.values(all);
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)));
+  return entries[0];
 }
 
 async function storePendingClose(event, tabId) {
@@ -78,6 +152,7 @@ async function storePendingClose(event, tabId) {
       chapter_number: event.chapter_number,
       event_type: "close",
       timestamp: event.timestamp,
+      title: knownTitles.get(key) || oldEvent?.title || null,
       id: crypto.randomUUID(),
     };
     all[key] = replacement;
@@ -131,6 +206,8 @@ async function submitTrackingEvent(event, tabId) {
     // Unresolved closes (written === false) wait for explicit user confirmation.
     if (event.event_type === "close" && result.written === false) {
       await storePendingClose(event, tabId);
+    } else if (event.is_confirmation) {
+      await clearPendingCloseForFic(event.fic_id);
     }
     console.log("Siagnos tracker API response:", response.status, responseText);
     return { ok: true, result };
@@ -138,6 +215,17 @@ async function submitTrackingEvent(event, tabId) {
     console.error("Siagnos tracker API request failed:", error);
     return { ok: false, error: "network" };
   }
+}
+
+// Clear any queued pending close once an explicit confirmation succeeds.
+async function clearPendingCloseForFic(ficId) {
+  await withPendingLock(async () => {
+    const all = await readPending();
+    const key = String(ficId);
+    if (!all[key]) return;
+    delete all[key];
+    await chrome.storage.local.set({ [PENDING_KEY]: all });
+  });
 }
 
 async function resolvePendingClose(message) {

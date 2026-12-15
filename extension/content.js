@@ -2,7 +2,9 @@ let hasReportedThisDocument = false;
 let leaveEventSent = false;
 let pendingNavigation = false;
 let confirmationHost = null;
+let oneshotHost = null;
 let displayedPendingId = null;
+let pagePort = null;
 
 /*
  * Guard against invalidated extension contexts (e.g. after reloading the
@@ -48,8 +50,12 @@ function renderPendingClose(pending) {
     return;
   }
   const state = getPageState();
-  if (!state || Number(state.fic_id) !== Number(pending.fic_id)) return;
+  if (!state) return;
   if (displayedPendingId === pending.id && confirmationHost) return;
+
+  // Show the pending fic title when confirming from a different AO3 page.
+  const isSameFic = Number(state.fic_id) === Number(pending.fic_id);
+  const ficLabel = pending.title || `Work #${Number(pending.fic_id)}`;
 
   confirmationHost?.remove();
   displayedPendingId = pending.id;
@@ -65,6 +71,7 @@ function renderPendingClose(pending) {
     .header{display:flex;align-items:center;gap:8px;margin:0 0 8px}
     .badge{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:#ffd8cf;background:rgba(224,90,71,.22);border:1px solid rgba(224,90,71,.45);border-radius:999px;padding:2px 8px}
     .title{font-weight:650;font-size:14px;margin:0;color:#fff}
+    .fic-name{margin:0 0 4px;font-size:12px;color:#fbbf24;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .copy{margin:0 0 14px;color:#cbd5e1;font-size:13.5px}
     .copy strong{color:#fff;font-weight:650}
     .actions{display:flex;gap:8px;justify-content:flex-end}
@@ -81,7 +88,10 @@ function renderPendingClose(pending) {
   card.className = "card";
   card.setAttribute("role", "dialog");
   card.setAttribute("aria-label", "Confirm reading progress");
-  card.innerHTML = `<div class="header"><span class="badge">Siagnos</span><p class="title">Reading check</p></div><p class="copy">Did you read through <strong>chapter ${Number(pending.chapter_number)}</strong>?</p><div class="actions"><button class="no" type="button">No</button><button class="yes" type="button">Yes</button></div><p class="error" role="status" hidden></p>`;
+  card.innerHTML = `<div class="header"><span class="badge">Siagnos</span><p class="title">Reading check</p></div>${isSameFic ? "" : '<p class="fic-name"></p>'}<p class="copy">Did you read through <strong>chapter ${Number(pending.chapter_number)}</strong>?</p><div class="actions"><button class="no" type="button">No</button><button class="yes" type="button">Yes</button></div><p class="error" role="status" hidden></p>`;
+  if (!isSameFic) {
+    card.querySelector(".fic-name").textContent = ficLabel;
+  }
   shadow.append(style, card);
   document.documentElement.appendChild(confirmationHost);
 
@@ -123,12 +133,15 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === "PENDING_CLOSE_UPDATED") renderPendingClose(message.pending);
 });
 
+function getWorkTitle() {
+  return document.querySelector("h2.title.heading")?.textContent?.trim() || null;
+}
+
 function getPageState() {
   const path = window.location.pathname;
 
-  // Multi-chapter work:
-  // /works/<fic_id>/chapters/<chapter_id>
-  const chapterMatch = path.match(/^\/works\/(\d+)\/chapters\/(\d+)/);
+  // Multi-chapter work (including /collections/<name>/works/<id>/chapters/<cid>):
+  const chapterMatch = path.match(/^(?:\/collections\/[^/]+)?\/works\/(\d+)\/chapters\/(\d+)/);
 
   if (chapterMatch) {
     const [, ficId, chapterId] = chapterMatch;
@@ -137,14 +150,14 @@ function getPageState() {
       fic_id: Number(ficId),
       chapter_id: Number(chapterId),
       chapter_number: getChapterNumber(),
+      title: getWorkTitle(),
       url: window.location.href,
       timestamp: new Date().toISOString(),
     };
   }
 
-  // Single-chapter work:
-  // /works/<fic_id>
-  const workMatch = path.match(/^\/works\/(\d+)\/?$/);
+  // Single-chapter work (one-shot):
+  const workMatch = path.match(/^(?:\/collections\/[^/]+)?\/works\/(\d+)\/?$/);
 
   if (workMatch) {
     const [, ficId] = workMatch;
@@ -153,6 +166,7 @@ function getPageState() {
       fic_id: Number(ficId),
       chapter_id: null,
       chapter_number: 1,
+      title: getWorkTitle(),
       url: window.location.href,
       timestamp: new Date().toISOString(),
     };
@@ -178,6 +192,94 @@ function getChapterNumber() {
   return 1;
 }
 
+/*
+ * Render a compact in-page "Mark as read" pill on single-chapter works
+ * (one-shots) so they can be confirmed directly from that single page.
+ */
+function renderOneshotAction(state) {
+  if (!state || state.chapter_id !== null || document.querySelector("#selected_id")) {
+    return;
+  }
+  if (oneshotHost) return;
+
+  oneshotHost = document.createElement("div");
+  oneshotHost.id = "siagnos-oneshot-host";
+  oneshotHost.style.cssText = "all:initial;position:fixed;z-index:2147483646;left:20px;bottom:20px;";
+  const shadow = oneshotHost.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = `
+    .pill{display:flex;align-items:center;gap:10px;font:13px/1.3 system-ui,-apple-system,sans-serif;color:#f8fafc;background:linear-gradient(165deg,#1b1f2e 0%,#121520 100%);border:1px solid rgba(255,255,255,.14);border-radius:999px;box-shadow:0 12px 28px rgba(0,0,0,.38),0 0 0 1px rgba(224,90,71,.24);padding:7px 10px 7px 14px}
+    .label{color:#cbd5e1;font-weight:600;font-size:12px}
+    button{font:600 12px system-ui,-apple-system,sans-serif;border:0;border-radius:999px;padding:6px 12px;cursor:pointer;background:#e05a47;color:#fff;transition:background-color .12s ease,opacity .12s ease}
+    button:hover:not(:disabled){background:#eb6b58}
+    button:disabled{opacity:.7;cursor:default}
+    button.done{background:#16a34a}
+  `;
+  const pill = document.createElement("div");
+  pill.className = "pill";
+  pill.innerHTML = `<span class="label">One-shot</span><button class="mark-read" type="button">Mark as read</button>`;
+  shadow.append(style, pill);
+  document.documentElement.appendChild(oneshotHost);
+
+  const btn = shadow.querySelector(".mark-read");
+  btn.addEventListener("click", () => {
+    btn.disabled = true;
+    btn.textContent = "Saving...";
+    // Confirm chapter 1 immediately and suppress any redundant close on unload.
+    const event = {
+      fic_id: state.fic_id,
+      chapter_number: 1,
+      event_type: "close",
+      timestamp: new Date().toISOString(),
+      is_confirmation: true,
+    };
+    safeSendMessage({ type: "TRACKING_EVENT", data: event }, (result, lastError) => {
+      if (lastError || !result?.ok) {
+        btn.disabled = false;
+        btn.textContent = "Retry mark read";
+        return;
+      }
+      leaveEventSent = true;
+      notifyPortLeaveHandled();
+      btn.classList.add("done");
+      btn.textContent = "Marked as read";
+    });
+  });
+}
+
+/*
+ * Open a lightweight port so background.js can detect abrupt tab closes.
+ */
+function connectPagePort(pageState) {
+  if (pagePort || !chrome.runtime?.id || typeof chrome.runtime.connect !== "function") {
+    return;
+  }
+  try {
+    pagePort = chrome.runtime.connect({ name: "siagnos-page" });
+    pagePort.postMessage({
+      type: "PAGE_CONTEXT",
+      data: {
+        fic_id: pageState.fic_id,
+        chapter_number: pageState.chapter_number,
+        title: pageState.title,
+      },
+    });
+    pagePort.onDisconnect.addListener(() => {
+      pagePort = null;
+    });
+  } catch {
+    pagePort = null;
+  }
+}
+
+function notifyPortLeaveHandled() {
+  try {
+    pagePort?.postMessage({ type: "LEAVE_HANDLED" });
+  } catch {
+    // Port may already be disconnected during unload.
+  }
+}
+
 function reportVisiblePage() {
   if (hasReportedThisDocument) {
     return;
@@ -198,6 +300,8 @@ function reportVisiblePage() {
   }
 
   hasReportedThisDocument = true;
+  connectPagePort(pageState);
+  renderOneshotAction(pageState);
 
   safeSendMessage({
     type: "PAGE_STATE",
@@ -225,7 +329,7 @@ function getDestinationChapter(link) {
   }
 
   const match = destinationUrl.pathname.match(
-    /^\/works\/(\d+)\/chapters\/(\d+)/
+    /^(?:\/collections\/[^/]+)?\/works\/(\d+)\/chapters\/(\d+)/
   );
 
   if (!match) {
@@ -340,6 +444,7 @@ function sendProgressEvent(destination) {
 
   leaveEventSent = true;
   pendingNavigation = true;
+  notifyPortLeaveHandled();
 
   const event = {
     fic_id: currentState.fic_id,
@@ -411,6 +516,7 @@ function sendCloseEvent() {
   }
 
   leaveEventSent = true;
+  notifyPortLeaveHandled();
 
   const event = {
     fic_id: currentState.fic_id,
